@@ -97,13 +97,13 @@ Generated answer:
 
 _SCORE_RE = re.compile(r"(?im)^\s*SCORE:\s*([0-4])\s*$")
 _JUSTIFICATION_RE = re.compile(r"(?im)^\s*JUSTIFICATION:\s*(.+?)\s*$")
-_FALLBACK_SCORE_RE = re.compile(r"\b([0-4])\b")
+_FALLBACK_SCORE_RE = re.compile(r"(?i)\bscore\s+(?:is\s+)?([0-4])\b")
 
 
 def _parse_score_response(text: str) -> tuple[float, str]:
     """Parse the LLM judge response into (normalized_score, justification).
 
-    Strategy: strict regex first, fallback to first integer in [0-4], hard failure
+    Strategy: strict regex first, fallback to an explicit score marker, hard failure
     returns 0.0 with error flag.
     """
     # Primary: strict format.
@@ -115,7 +115,7 @@ def _parse_score_response(text: str) -> tuple[float, str]:
         justification = justification_match.group(1) if justification_match else ""
         return _VALID_SCORES.get(raw, 0.0), justification
 
-    # Fallback: strip code fences and find first integer near a SCORE marker.
+    # Only recover an explicit score. Dates in an explanation are not grades.
     cleaned = re.sub(r"```\w*\n?", "", text)
     fallback_match = _FALLBACK_SCORE_RE.search(cleaned)
     if fallback_match:
@@ -128,6 +128,10 @@ def _parse_score_response(text: str) -> tuple[float, str]:
     # Hard failure.
     logger.error("Could not parse judge output: %s", text[:200])
     return 0.0, f"PARSE_ERROR: {text[:160]}"
+
+
+class _IncompleteCompletion(RuntimeError):
+    """The model returned no final text or exhausted its output budget."""
 
 
 def _chat(
@@ -155,7 +159,16 @@ def _chat(
     )
     resp.raise_for_status()
     data = resp.json()
-    return str(data["choices"][0]["message"]["content"])
+    choice = data["choices"][0]
+    content = choice["message"]["content"]
+    reason = choice.get("finish_reason")
+    if not isinstance(content, str) or not content.strip() or reason == "length":
+        usage: dict[str, object] = data.get("usage") or {}
+        tokens = usage.get("completion_tokens")
+        raise _IncompleteCompletion(
+            f"Incomplete completion (finish_reason={reason}, completion_tokens={tokens})"
+        )
+    return content
 
 
 def generate_answer(
@@ -169,25 +182,28 @@ def generate_answer(
     # Truncate context to avoid exceeding model context window.
     if len(context) > max_context_chars:
         context = context[:max_context_chars] + "\n[…truncated]"
-    return _chat(
-        [
-            {
-                "role": "system",
-                "content": (
-                    "You are a helpful assistant answering questions about a conversation. "
-                    "Use ONLY the provided context to answer. If the context contains "
-                    "contradictory information, explicitly identify the contradiction "
-                    "and ask for clarification. If temporal information is present, "
-                    "use it for date/time calculations."
-                ),
-            },
-            {
-                "role": "user",
-                "content": f"Context:\n{context}\n\nQuestion: {question}",
-            },
-        ],
-        cfg=cfg,
-    )
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "You are a helpful assistant answering questions about a conversation. "
+                "Use ONLY the provided context to answer. If the context contains "
+                "contradictory information, explicitly identify the contradiction "
+                "and ask for clarification. If temporal information is present, "
+                "use it for date/time calculations."
+            ),
+        },
+        {
+            "role": "user",
+            "content": f"Context:\n{context}\n\nQuestion: {question}",
+        },
+    ]
+    c = cfg or _DEFAULT_CFG
+    try:
+        return _chat(messages, cfg=c)
+    except _IncompleteCompletion as exc:
+        logger.warning("Retrying generation with twice the output budget. %s", exc)
+        return _chat(messages, cfg=c, max_tokens=2 * c.chat_max_tokens)
 
 
 def score_answer(
@@ -211,14 +227,16 @@ def score_answer(
         generated_answer=generated_answer or "(empty answer)",
     )
 
-    try:
-        raw_output = _chat(
-            [{"role": "user", "content": prompt}],
-            cfg=cfg,
-            max_tokens=1024,  # Gemma4 uses ~700 reasoning tokens before output.
-        )
-    except Exception:
-        logger.exception("LLM call failed for scoring")
-        return 0.0, "LLM_ERROR"
-
-    return _parse_score_response(raw_output)
+    for budget in (1024, 2048):
+        try:
+            raw_output = _chat([{"role": "user", "content": prompt}], cfg=cfg, max_tokens=budget)
+            score, why = _parse_score_response(raw_output)
+            if not why.startswith("PARSE_ERROR"):
+                return score, why
+        except (httpx.HTTPError, _IncompleteCompletion) as exc:
+            if budget == 2048:
+                raise
+            logger.warning("Retrying failed judgment (%s)", exc)
+            continue
+        logger.warning("Retrying invalid judgment")
+    raise RuntimeError("Judge produced no valid score")

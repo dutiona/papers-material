@@ -9,9 +9,17 @@ from __future__ import annotations
 import json
 import logging
 from pathlib import Path
+from typing import Any, TypedDict
 
 import numpy as np
 from scipy.stats import binomtest
+
+
+class McNemar(TypedDict):
+    contingency: dict[str, int]
+    n_discordant: int
+    p_value: float
+
 
 logger = logging.getLogger(__name__)
 
@@ -34,7 +42,7 @@ def bootstrap_ci(
 
 def mcnemar_exact(
     typed_scores: np.ndarray, flat_scores: np.ndarray, threshold: float = 0.5
-) -> dict:
+) -> McNemar:
     """McNemar exact test on binarised scores.
 
     Converts scores to binary (>threshold = correct), builds the 2x2
@@ -71,7 +79,7 @@ def analyse_condition(
     flat_scores: np.ndarray,
     label: str,
     rng: np.random.Generator,
-) -> dict:
+) -> dict[str, object]:
     """Full analysis for one category or overall."""
     delta = typed_scores - flat_scores
     typed_ci = bootstrap_ci(typed_scores, rng=rng)
@@ -79,7 +87,7 @@ def analyse_condition(
     delta_ci = bootstrap_ci(delta, rng=rng)
     mcnemar = mcnemar_exact(typed_scores, flat_scores)
 
-    result = {
+    result: dict[str, object] = {
         "typed_mean": float(typed_scores.mean()),
         "typed_ci": list(typed_ci),
         "flat_mean": float(flat_scores.mean()),
@@ -106,23 +114,32 @@ def analyse_condition(
     return result
 
 
-def run(trials_path: Path, output_path: Path) -> dict:
+def run(trials_path: Path, output_path: Path) -> dict[str, object]:
     """Run significance analysis on trial results."""
-    trials = json.loads(trials_path.read_text())
+    trials: list[dict[str, Any]] = json.loads(trials_path.read_text())
     rng = np.random.default_rng(42)
 
-    # Build paired arrays: match by question text, sorted consistently.
-    questions = sorted({t["question"] for t in trials})
-    typed_map = {t["question"]: t["score"] for t in trials if t["condition"] == "typed"}
-    flat_map = {t["question"]: t["score"] for t in trials if t["condition"] == "flat"}
-    cat_map = {t["question"]: t["category"] for t in trials}
+    def key(t: dict[str, Any]) -> tuple[str, str, str]:
+        return (t["conversation_id"], t["category"], t["question"])
 
+    if any(t.get("justification", "").startswith(("LLM_ERROR", "PARSE_ERROR")) for t in trials):
+        raise ValueError("Invalid judgments in input")
+    if any(not (t.get("generated_answer") or "").strip() for t in trials):
+        raise ValueError("Missing or empty answer in input")
+    if any(t["score"] not in (0, 0.25, 0.5, 0.75, 1) for t in trials):
+        raise ValueError("Off-scale judgment")
+    typed_map = {key(t): t["score"] for t in trials if t["condition"] == "typed"}
+    flat_map = {key(t): t["score"] for t in trials if t["condition"] == "flat"}
+    if not trials or typed_map.keys() != flat_map.keys() or len(trials) != 2 * len(typed_map):
+        raise ValueError("Missing or duplicate pairs")
+    questions = sorted(typed_map)
+    cat_map = {k: k[1] for k in questions}
     typed_all = np.array([typed_map[q] for q in questions])
     flat_all = np.array([flat_map[q] for q in questions])
 
     logger.info("=== Significance Analysis ===")
 
-    results: dict = {}
+    results: dict[str, object] = {}
 
     # Overall
     results["overall"] = analyse_condition(typed_all, flat_all, "overall", rng)
@@ -132,6 +149,8 @@ def run(trials_path: Path, output_path: Path) -> dict:
         mask = [cat_map[q] == cat for q in questions]
         typed_cat = typed_all[mask]
         flat_cat = flat_all[mask]
+        if not len(typed_cat):
+            continue
         results[cat] = analyse_condition(typed_cat, flat_cat, cat, rng)
 
     # Save
@@ -144,4 +163,9 @@ def run(trials_path: Path, output_path: Path) -> dict:
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    run(Path("results/trials.json"), Path("results/significance.json"))
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("run", type=Path)
+    folder = parser.parse_args().run
+    run(folder / "trials.json", folder / "significance.json")

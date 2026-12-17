@@ -8,6 +8,7 @@ __pycache__/
 data/*.json
 data/*.parquet
 data/*.csv
+data/tmp*/
 data/*.db
 data/*.db.snapshot
 data/*.db-wal
@@ -17,6 +18,7 @@ data/*.db-shm
 # Results (regenerable)
 results/*.json
 results/*.csv
+results/run-*/
 !results/.gitkeep
 
 # Editor

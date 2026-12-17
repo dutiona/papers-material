@@ -2,17 +2,16 @@
 
 from __future__ import annotations
 
-import shutil
 from pathlib import Path
 
 import pytest
 
 from config import Config
 from dataset.types import ChatTurn
-from routing.me_store import MEStore, _parse_time_anchor
+from routing.me_store import _ME_CLI, MEStore, _parse_time_anchor
 
 # Skip all tests if ME CLI is not built or Ollama is unreachable.
-_ME_CLI = Path.home() / "dev/memory-engine/target/release/memory-engine-cli"
+
 _requires_me_cli = pytest.mark.skipif(not _ME_CLI.exists(), reason="ME CLI not built")
 
 
