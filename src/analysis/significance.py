@@ -124,6 +124,8 @@ def run(trials_path: Path, output_path: Path) -> dict[str, object]:
 
     if any(t.get("justification", "").startswith(("LLM_ERROR", "PARSE_ERROR")) for t in trials):
         raise ValueError("Invalid judgments in input")
+    if any(not (t.get("generated_answer") or "").strip() for t in trials):
+        raise ValueError("Missing or empty answer in input")
     if any(t["score"] not in (0, 0.25, 0.5, 0.75, 1) for t in trials):
         raise ValueError("Off-scale judgment")
     typed_map = {key(t): t["score"] for t in trials if t["condition"] == "typed"}

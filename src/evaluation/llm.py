@@ -130,6 +130,10 @@ def _parse_score_response(text: str) -> tuple[float, str]:
     return 0.0, f"PARSE_ERROR: {text[:160]}"
 
 
+class _IncompleteCompletion(RuntimeError):
+    """The model returned no final text or exhausted its output budget."""
+
+
 def _chat(
     messages: list[dict[str, str]],
     *,
@@ -157,9 +161,14 @@ def _chat(
     data = resp.json()
     choice = data["choices"][0]
     content = choice["message"]["content"]
-    if not content or not content.strip() or choice.get("finish_reason") == "length":
-        raise RuntimeError("Empty or truncated model response")
-    return str(content)
+    reason = choice.get("finish_reason")
+    if not isinstance(content, str) or not content.strip() or reason == "length":
+        usage: dict[str, object] = data.get("usage") or {}
+        tokens = usage.get("completion_tokens")
+        raise _IncompleteCompletion(
+            f"Incomplete completion (finish_reason={reason}, completion_tokens={tokens})"
+        )
+    return content
 
 
 def generate_answer(
@@ -173,25 +182,28 @@ def generate_answer(
     # Truncate context to avoid exceeding model context window.
     if len(context) > max_context_chars:
         context = context[:max_context_chars] + "\n[…truncated]"
-    return _chat(
-        [
-            {
-                "role": "system",
-                "content": (
-                    "You are a helpful assistant answering questions about a conversation. "
-                    "Use ONLY the provided context to answer. If the context contains "
-                    "contradictory information, explicitly identify the contradiction "
-                    "and ask for clarification. If temporal information is present, "
-                    "use it for date/time calculations."
-                ),
-            },
-            {
-                "role": "user",
-                "content": f"Context:\n{context}\n\nQuestion: {question}",
-            },
-        ],
-        cfg=cfg,
-    )
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "You are a helpful assistant answering questions about a conversation. "
+                "Use ONLY the provided context to answer. If the context contains "
+                "contradictory information, explicitly identify the contradiction "
+                "and ask for clarification. If temporal information is present, "
+                "use it for date/time calculations."
+            ),
+        },
+        {
+            "role": "user",
+            "content": f"Context:\n{context}\n\nQuestion: {question}",
+        },
+    ]
+    c = cfg or _DEFAULT_CFG
+    try:
+        return _chat(messages, cfg=c)
+    except _IncompleteCompletion as exc:
+        logger.warning("Retrying generation with twice the output budget. %s", exc)
+        return _chat(messages, cfg=c, max_tokens=2 * c.chat_max_tokens)
 
 
 def score_answer(
@@ -221,8 +233,10 @@ def score_answer(
             score, why = _parse_score_response(raw_output)
             if not why.startswith("PARSE_ERROR"):
                 return score, why
-        except (httpx.HTTPError, RuntimeError):
+        except (httpx.HTTPError, _IncompleteCompletion) as exc:
             if budget == 2048:
                 raise
+            logger.warning("Retrying failed judgment (%s)", exc)
+            continue
         logger.warning("Retrying invalid judgment")
     raise RuntimeError("Judge produced no valid score")

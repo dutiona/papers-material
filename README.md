@@ -73,11 +73,13 @@ Set `ME_CLI` to the absolute path of a memory-engine CLI supporting
 `--format json batch-ingest` (tested with v0.1.0). For an offline 100K run,
 `BEAM_100K_PARQUET` can point at the downloaded BEAM split.
 
-A failed or partial ingest, failed query, empty or truncated generation, or
-unrecoverable judgment now stops the run. A successful search with zero hits
-still counts as an observation. A failed judgment gets one retry with a larger
-output budget. A valid grade of zero remains zero. The paired analysis rejects
-error-marked records, including those in the archived pilot, so use the original
+Failed or partial ingestion and query errors stop the run. A successful search
+with zero hits still counts as an observation. Empty or length-limited answers
+and invalid judgments each get one retry with twice the output budget. Check
+the finish reason and completion token count in the warning if available.
+A second failure stops the run. A valid grade of zero remains zero.
+The paired analysis rejects empty answers and error-marked records, including
+those in the archived pilot, so use the original
 revision to reproduce the archived statistics.
 
 ## Project structure

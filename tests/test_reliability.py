@@ -73,13 +73,18 @@ def test_experiment_does_not_score_model_outage(tmp_path, monkeypatch):
     assert not list(tmp_path.rglob("summary.json"))
 
 
-@pytest.mark.parametrize("problem", ["missing", "duplicate", "error", "scale"])
+@pytest.mark.parametrize("problem", ["missing", "duplicate", "error", "scale", "blank"])
 def test_significance_rejects_invalid_pairs(problem, tmp_path):
     from analysis.significance import run
 
     trials = [
         dict(
-            category="temporal_reasoning", question="q", conversation_id="c", condition=a, score=1.0
+            category="temporal_reasoning",
+            question="q",
+            conversation_id="c",
+            condition=a,
+            score=1.0,
+            generated_answer="answer",
         )
         for a in ["typed", "flat"]
     ]
@@ -89,6 +94,8 @@ def test_significance_rejects_invalid_pairs(problem, tmp_path):
         trials.pop()
     if problem == "error":
         trials[0]["justification"] = "PARSE_ERROR"
+    if problem == "blank":
+        trials[0]["generated_answer"] = "  "
     if problem == "scale":
         trials[0]["score"] = 1.5
     f = tmp_path / "inputs.json"
@@ -136,3 +143,52 @@ def test_judge_recovers_on_second_attempt(monkeypatch):
         0.75,
         "Minor omission.",
     )
+
+
+@pytest.mark.parametrize(
+    ("content", "reason"), [("", "stop"), ("   ", "stop"), ("partial", "length"), (None, "length")]
+)
+def test_incomplete_answer_retries_once(monkeypatch, caplog, content, reason):
+    import httpx
+
+    from evaluation.llm import generate_answer
+
+    budgets = []
+
+    def completion(url, json, **kwargs):
+        budgets.append(json["max_tokens"])
+        text, finish = (content, reason) if len(budgets) == 1 else ("17 days", "stop")
+        return httpx.Response(
+            200,
+            request=httpx.Request("POST", url),
+            json={
+                "choices": [{"message": {"content": text}, "finish_reason": finish}],
+                "usage": {"completion_tokens": 1024},
+            },
+        )
+
+    monkeypatch.setattr(httpx, "post", completion)
+    assert generate_answer("when?", "excerpt") == "17 days"
+    assert budgets == [1024, 2048]
+    assert f"finish_reason={reason}" in caplog.text and "completion_tokens=1024" in caplog.text
+
+
+def test_answer_repeated_failure_stops(monkeypatch):
+    import httpx
+
+    from evaluation.llm import generate_answer
+
+    calls = []
+
+    def completion(url, **kwargs):
+        calls.append(url)
+        return httpx.Response(
+            200,
+            request=httpx.Request("POST", url),
+            json={"choices": [{"message": {"content": ""}, "finish_reason": "length"}]},
+        )
+
+    monkeypatch.setattr(httpx, "post", completion)
+    with pytest.raises(RuntimeError, match="finish_reason=length"):
+        generate_answer("when?", "excerpt")
+    assert len(calls) == 2
