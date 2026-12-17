@@ -8,16 +8,23 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import subprocess
 import tempfile
+from datetime import date
 from pathlib import Path
+from typing import Any
 
 from config import Config
 from dataset.types import ChatTurn
 
 logger = logging.getLogger(__name__)
 
-_ME_CLI = Path.home() / "dev/memory-engine/target/release/memory-engine-cli"
+_ME_CLI = Path(
+    os.environ.get(
+        "ME_CLI", str(Path.home() / "dev/memory-engine/target/release/memory-engine-cli")
+    )
+)
 
 
 class MEStore:
@@ -85,6 +92,8 @@ class MEStore:
                 str(_ME_CLI),
                 "--db",
                 str(self._db_path),
+                "--format",
+                "json",
                 "batch-ingest",
                 "--file",
                 jsonl_path,
@@ -99,10 +108,16 @@ class MEStore:
 
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
             if result.returncode != 0:
-                logger.error("ME batch-ingest failed: %s", result.stderr)
-                return 0
-
-            logger.info("ME flush: %s", result.stdout.strip())
+                raise RuntimeError(f"ME batch-ingest failed: {result.stderr}")
+            try:
+                summary = json.loads(result.stdout)
+                counts = tuple(
+                    summary[k] for k in ("total_ingested", "total_skipped", "failed_batches")
+                )
+            except (ValueError, KeyError, TypeError) as exc:
+                raise RuntimeError("Invalid ME ingest report") from exc
+            if counts != (len(self._pending_lines), 0, 0):
+                raise RuntimeError(f"ME did not ingest the entire batch: {summary}")
             self._flushed = True
             count = len(self._pending_lines)
             self._pending_lines.clear()
@@ -149,24 +164,28 @@ class MEStore:
 
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
         if result.returncode != 0:
-            logger.error("ME query failed: %s", result.stderr)
-            return []
-
+            raise RuntimeError(f"ME query failed: {result.stderr}")
         try:
-            raw: list[dict[str, object]] = json.loads(result.stdout)
-        except json.JSONDecodeError:
-            logger.error("ME query returned invalid JSON: %s", result.stdout[:200])
-            return []
+            raw: list[dict[str, Any]] = json.loads(result.stdout)
+        except ValueError as exc:
+            raise RuntimeError("Invalid ME response") from exc
+        if type(raw) is not list or any(
+            type(x) is not dict
+            or not isinstance(x.get("fact"), dict)
+            or not x["fact"].get("content")
+            for x in raw
+        ):
+            raise RuntimeError("Malformed ME hits")
 
         # Extract just what we need (skip the huge embedding vectors).
         return [
             {
-                "content": _nested_get(item, "fact", "content", default=""),
+                "content": item["fact"].get("content", ""),
                 "score": item.get("score", 0.0),
-                "fact_type": _nested_get(item, "fact", "fact_type", default=""),
-                "t_valid": _nested_get(item, "fact", "t_valid"),
-                "t_invalid": _nested_get(item, "fact", "t_invalid"),
-                "importance": _nested_get(item, "fact", "importance", default=0.0),
+                "fact_type": item["fact"].get("fact_type", ""),
+                "t_valid": item["fact"].get("t_valid"),
+                "t_invalid": item["fact"].get("t_invalid"),
+                "importance": item["fact"].get("importance", 0.0),
             }
             for item in raw
         ]
@@ -239,7 +258,7 @@ _MONTH_MAP: dict[str, str] = {
 def _parse_time_anchor(anchor: str) -> str | None:
     """Parse BEAM time_anchor (e.g., 'March-15') into RFC 3339.
 
-    Returns None if unparseable. Assumes year 2024 (BEAM conversations
+    Returns None if unparseable. Defaults to 2024 only when the year is omitted (BEAM conversations
     are set in 2024).
     """
     if not anchor or not anchor.strip():
@@ -248,7 +267,7 @@ def _parse_time_anchor(anchor: str) -> str | None:
     import re
 
     # Format: "Month-Day" or "Month Day"
-    m = re.match(r"(\w+)[-\s]+(\d{1,2})", anchor.strip())
+    m = re.fullmatch(r"(\w+)[-\s]+(\d{1,2})(?:[ ,\-]+(\d{4}))?", anchor.strip())
     if not m:
         return None
 
@@ -259,15 +278,8 @@ def _parse_time_anchor(anchor: str) -> str | None:
     if not month:
         return None
 
-    return f"2024-{month}-{day:02d}T00:00:00Z"
-
-
-def _nested_get(d: dict[str, object], *keys: str, default: object = None) -> object:
-    """Safely get a nested dict value."""
-    current: object = d
-    for key in keys:
-        if isinstance(current, dict):
-            current = current.get(key, default)
-        else:
-            return default
-    return current
+    try:
+        stamp = date(int(m.group(3) or 2024), int(month), day)
+    except ValueError:
+        return None
+    return stamp.isoformat() + "T00:00:00Z"

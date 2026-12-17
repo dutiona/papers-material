@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import logging
+import os
 from typing import Any
 
 from datasets import load_dataset  # type: ignore[import-untyped]
@@ -113,6 +114,10 @@ def load_beam(split: str = "100K") -> list[Conversation]:
         msg = f"Invalid split '{split}'. Choose from {VALID_SPLITS}"
         raise ValueError(msg)
 
+    if split == "100K" and (local := os.environ.get("BEAM_100K_PARQUET")):
+        import pyarrow.parquet as pq
+
+        return [_parse_conversation(row) for row in pq.ParquetFile(local).read().to_pylist()]
     logger.info("Loading BEAM dataset (split=%s) from HuggingFace...", split)
     ds = load_dataset(_HF_REPO, split=split)  # pyright: ignore[reportUnknownVariableType]
     rows: list[dict[str, Any]] = [dict(row) for row in ds]  # pyright: ignore[reportUnknownArgumentType,reportUnknownVariableType]

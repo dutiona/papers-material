@@ -9,13 +9,14 @@ from __future__ import annotations
 import json
 import logging
 import time
+from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory, mkdtemp
 
 from baseline.store import FlatStore
 from classifier.router import RouterMode
 from config import Config
 from dataset.loader import load_beam
-from dataset.types import Conversation, ProbingQuestion, QueryRoute, QuestionCategory
 from evaluation.llm import generate_answer, score_answer
 from evaluation.types import ExperimentReport, TrialResult
 from routing.ingest import ingest_conversation_flat, ingest_conversation_kb, ingest_conversation_me
@@ -47,9 +48,32 @@ def run_experiment(
         ExperimentReport with all trial results.
     """
     c = cfg or Config()
-    c.data_dir.mkdir(parents=True, exist_ok=True)
+    if top_k <= 0 or (max_conversations is not None and max_conversations <= 0):
+        raise ValueError("Counts must be positive")
     c.results_dir.mkdir(parents=True, exist_ok=True)
+    c.data_dir.mkdir(parents=True, exist_ok=True)
+    # Each invocation owns its files, including failed runs.
+    with TemporaryDirectory(dir=c.data_dir) as data:
+        local = replace(c, data_dir=Path(data))
+        with KBStore(local.kb_db_path, cfg=local) as kb, FlatStore(local.flat_db_path) as flat:
+            me = MEStore(local.me_db_path, cfg=local)
+            report = _run(local, kb, me, flat, split, max_conversations, router_mode, top_k)
+    folder = Path(mkdtemp(prefix="run-", dir=c.results_dir))
+    _save_report(report, folder)
+    logger.info("Completed run in %s", folder)
+    return report
 
+
+def _run(
+    c: Config,
+    kb: KBStore,
+    me: MEStore,
+    flat: FlatStore,
+    split: str,
+    max_conversations: int | None,
+    router_mode: RouterMode,
+    top_k: int,
+) -> ExperimentReport:
     # ── Step 1: Load dataset ──────────────────────────────────────
     logger.info("Loading BEAM dataset (split=%s)...", split)
     conversations = load_beam(split)
@@ -59,10 +83,6 @@ def run_experiment(
 
     # ── Step 2: Ingest into all stores ────────────────────────────
     logger.info("Ingesting into stores...")
-    kb = KBStore(c.kb_db_path, cfg=c)
-    me = MEStore(c.me_db_path, cfg=c)
-    flat = FlatStore(c.flat_db_path)
-
     for i, conv in enumerate(conversations):
         t0 = time.time()
         kb_stats = ingest_conversation_kb(conv, kb)
@@ -83,7 +103,13 @@ def run_experiment(
     # ME requires a single batch-ingest --create call (CLI read-only limitation).
     logger.info("Flushing ME store (single batch-ingest call)...")
     me_total = me.flush()
-    logger.info("ME flush complete: %d facts ingested", me_total)
+    expected = sum(len(conv.all_turns) for conv in conversations)
+    if expected == 0 or me_total != expected or flat.count() != expected:
+        raise RuntimeError(f"Expected {expected} turns, got ME={me_total}, flat={flat.count()}")
+    # KB chunks are content-addressed, so repeated text shares a chunk.
+    distinct = len({t.content for conv in conversations for t in conv.all_turns})
+    if kb.chunk_count() != distinct:
+        raise RuntimeError(f"Expected {distinct} distinct KB chunks, got {kb.chunk_count()}")
 
     logger.info(
         "Ingestion complete: KB=%d chunks/%d conclusions, ME=%d facts, flat=%d chunks",
@@ -96,115 +122,33 @@ def run_experiment(
     # ── Step 3: Run trials ────────────────────────────────────────
     trials: list[TrialResult] = []
     all_questions = [q for conv in conversations for q in conv.experiment_questions]
-    logger.info(
-        "Running %d trials (×2 conditions = %d LLM calls)...",
-        len(all_questions),
-        len(all_questions) * 4,
-    )
-
-    for i, question in enumerate(all_questions):
-        logger.info(
-            "  Q %d/%d [%s]: %s",
-            i + 1,
-            len(all_questions),
-            question.category.value,
-            question.question[:60],
-        )
-
-        typed_context = ""
-        route = QueryRoute.KNOWLEDGE
-        try:
-            # ── Typed routing condition ───────────────────────────────
-            typed_context, route = retrieve_typed(
-                question,
-                kb=kb,
-                me=me,
-                router_mode=router_mode,
-                top_k=top_k,
+    keys = {(q.conversation_id, q.category, q.question) for q in all_questions}
+    if not keys or len(keys) != len(all_questions):
+        raise ValueError("Empty or duplicate trial keys")
+    for i, question in enumerate(all_questions, 1):
+        logger.info("Q %d/%d [%s]", i, len(all_questions), question.category.value)
+        typed, route = retrieve_typed(question, kb=kb, me=me, router_mode=router_mode, top_k=top_k)
+        control = retrieve_flat(question, flat=flat, top_k=top_k)
+        for condition, context in (("typed", typed), ("flat", control)):
+            answer = generate_answer(question.question, context, cfg=c)
+            score, justification = score_answer(
+                question.question, question.ideal_answer, answer, question.category, cfg=c
             )
-            typed_answer = generate_answer(question.question, typed_context, cfg=c)
-            typed_score, typed_justification = score_answer(
-                question.question,
-                question.ideal_answer,
-                typed_answer,
-                question.category,
-                cfg=c,
+            trials.append(
+                TrialResult(
+                    question_text=question.question,
+                    ideal_answer=question.ideal_answer,
+                    generated_answer=answer,
+                    retrieved_context=context[:500],
+                    category=question.category,
+                    route=route,
+                    conversation_id=question.conversation_id,
+                    condition=condition,
+                    score=score,
+                    justification=justification,
+                )
             )
-        except Exception:
-            logger.exception("Typed condition failed for Q %d", i + 1)
-            typed_answer, typed_score, typed_justification = "", 0.0, "LLM_ERROR"
-
-        trials.append(
-            TrialResult(
-                question_text=question.question,
-                ideal_answer=question.ideal_answer,
-                generated_answer=typed_answer,
-                retrieved_context=typed_context[:500],  # Truncate for storage.
-                category=question.category,
-                route=route,
-                conversation_id=question.conversation_id,
-                condition="typed",
-                score=typed_score,
-                justification=typed_justification,
-            )
-        )
-
-        flat_context = ""
-        try:
-            # ── Flat baseline condition ───────────────────────────────
-            flat_context = retrieve_flat(question, flat=flat, top_k=top_k)
-            flat_answer = generate_answer(question.question, flat_context, cfg=c)
-            flat_score, flat_justification = score_answer(
-                question.question,
-                question.ideal_answer,
-                flat_answer,
-                question.category,
-                cfg=c,
-            )
-        except Exception:
-            logger.exception("Flat condition failed for Q %d", i + 1)
-            flat_answer, flat_score, flat_justification = "", 0.0, "LLM_ERROR"
-
-        trials.append(
-            TrialResult(
-                question_text=question.question,
-                ideal_answer=question.ideal_answer,
-                generated_answer=flat_answer,
-                retrieved_context=flat_context[:500],
-                category=question.category,
-                route=route,
-                conversation_id=question.conversation_id,
-                condition="flat",
-                score=flat_score,
-                justification=flat_justification,
-            )
-        )
-
-        logger.info(
-            "    typed=%.2f flat=%.2f (route=%s)",
-            typed_score,
-            flat_score,
-            route.value,
-        )
-
-    # ── Step 4: Report ────────────────────────────────────────────
-    report = ExperimentReport(trials=trials)
-    _save_report(report, c.results_dir)
-
-    logger.info("=== RESULTS ===")
-    for cat, scores in report.mean_by_category_and_condition().items():
-        logger.info(
-            "  %s: typed=%.3f flat=%.3f (delta=%+.3f)",
-            cat,
-            scores["typed"],
-            scores["flat"],
-            scores["typed"] - scores["flat"],
-        )
-
-    kb.close()
-    flat.close()
-
-    return report
+    return ExperimentReport(trials=trials)
 
 
 def _save_report(report: ExperimentReport, results_dir: Path) -> None:
@@ -287,7 +231,8 @@ def main() -> None:
     overall = report.mean_by_condition()
     delta_overall = overall["typed"] - overall["flat"]
     print(
-        f"  {'OVERALL':30s}  typed={overall['typed']:.3f}  flat={overall['flat']:.3f}  Δ={delta_overall:+.3f}"
+        f"  {'OVERALL':30s}  typed={overall['typed']:.3f} "
+        f" flat={overall['flat']:.3f}  Δ={delta_overall:+.3f}"
     )
     print("=" * 60)
 

@@ -39,7 +39,7 @@ BEAM dataset (HuggingFace Mohammadta/BEAM, 100K split)
   LLM Scoring (debate-designed prompt, 0-4 integer scale)
          │
          ▼
-  results/summary.json + results/trials.json
+  results/run-<id>/{summary,trials}.json
 ```
 
 ## Quick start
@@ -48,7 +48,7 @@ BEAM dataset (HuggingFace Mohammadta/BEAM, 100K split)
 # Prerequisites: uv, Ollama (embeddings), LM Studio (gemma4)
 uv sync
 PYTHONPATH=src OLLAMA_HOST=http://host.docker.internal:11434 \
-  uv run pytest -v                                    # 57 tests
+  uv run pytest -v
 
 # Smoke test (2 conversations, ~9 min)
 PYTHONPATH=src OLLAMA_HOST=http://host.docker.internal:11434 \
@@ -58,6 +58,27 @@ PYTHONPATH=src OLLAMA_HOST=http://host.docker.internal:11434 \
 PYTHONPATH=src OLLAMA_HOST=http://host.docker.internal:11434 \
   uv run python -m experiment -v
 ```
+
+### Checking a new run
+
+Each invocation starts with empty temporary stores under `data/`. Successful runs
+print a new `results/run-<id>/` directory. Earlier pilot artifacts stay in place.
+To analyze a new run, pass its directory explicitly.
+
+```bash
+PYTHONPATH=src uv run python -m analysis.significance "results/run-<id>"
+```
+
+Set `ME_CLI` to the absolute path of a memory-engine CLI supporting
+`--format json batch-ingest` (tested with v0.1.0). For an offline 100K run,
+`BEAM_100K_PARQUET` can point at the downloaded BEAM split.
+
+A failed or partial ingest, failed query, empty or truncated generation, or
+unrecoverable judgment now stops the run. A successful search with zero hits
+still counts as an observation. A failed judgment gets one retry with a larger
+output budget. A valid grade of zero remains zero. The paired analysis rejects
+error-marked records, including those in the archived pilot, so use the original
+revision to reproduce the archived statistics.
 
 ## Project structure
 
@@ -81,7 +102,7 @@ src/
     ├── me_store.py           # memory-engine wrapper (bi-temporal via CLI)
     ├── ingest.py             # BEAM → KB/ME/flat ingestion pipeline
     └── router.py             # Typed routing dispatch
-tests/                       # 57 tests across all modules
+tests/                       # Unit and integration tests
 doc/
 ├── PROMPT.md                # Experiment design specification
 └── debate-scoring-prompt/   # 3-round scoring prompt debate record

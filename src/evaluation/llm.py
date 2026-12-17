@@ -97,13 +97,13 @@ Generated answer:
 
 _SCORE_RE = re.compile(r"(?im)^\s*SCORE:\s*([0-4])\s*$")
 _JUSTIFICATION_RE = re.compile(r"(?im)^\s*JUSTIFICATION:\s*(.+?)\s*$")
-_FALLBACK_SCORE_RE = re.compile(r"\b([0-4])\b")
+_FALLBACK_SCORE_RE = re.compile(r"(?i)\bscore\s+(?:is\s+)?([0-4])\b")
 
 
 def _parse_score_response(text: str) -> tuple[float, str]:
     """Parse the LLM judge response into (normalized_score, justification).
 
-    Strategy: strict regex first, fallback to first integer in [0-4], hard failure
+    Strategy: strict regex first, fallback to an explicit score marker, hard failure
     returns 0.0 with error flag.
     """
     # Primary: strict format.
@@ -115,7 +115,7 @@ def _parse_score_response(text: str) -> tuple[float, str]:
         justification = justification_match.group(1) if justification_match else ""
         return _VALID_SCORES.get(raw, 0.0), justification
 
-    # Fallback: strip code fences and find first integer near a SCORE marker.
+    # Only recover an explicit score. Dates in an explanation are not grades.
     cleaned = re.sub(r"```\w*\n?", "", text)
     fallback_match = _FALLBACK_SCORE_RE.search(cleaned)
     if fallback_match:
@@ -155,7 +155,11 @@ def _chat(
     )
     resp.raise_for_status()
     data = resp.json()
-    return str(data["choices"][0]["message"]["content"])
+    choice = data["choices"][0]
+    content = choice["message"]["content"]
+    if not content or not content.strip() or choice.get("finish_reason") == "length":
+        raise RuntimeError("Empty or truncated model response")
+    return str(content)
 
 
 def generate_answer(
@@ -211,14 +215,14 @@ def score_answer(
         generated_answer=generated_answer or "(empty answer)",
     )
 
-    try:
-        raw_output = _chat(
-            [{"role": "user", "content": prompt}],
-            cfg=cfg,
-            max_tokens=1024,  # Gemma4 uses ~700 reasoning tokens before output.
-        )
-    except Exception:
-        logger.exception("LLM call failed for scoring")
-        return 0.0, "LLM_ERROR"
-
-    return _parse_score_response(raw_output)
+    for budget in (1024, 2048):
+        try:
+            raw_output = _chat([{"role": "user", "content": prompt}], cfg=cfg, max_tokens=budget)
+            score, why = _parse_score_response(raw_output)
+            if not why.startswith("PARSE_ERROR"):
+                return score, why
+        except (httpx.HTTPError, RuntimeError):
+            if budget == 2048:
+                raise
+        logger.warning("Retrying invalid judgment")
+    raise RuntimeError("Judge produced no valid score")
